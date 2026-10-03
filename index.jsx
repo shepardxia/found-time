@@ -72,27 +72,19 @@ const LIT = {
 };
 
 // The numeral is one run, so it carries one pause before and one after.
-const glyphs = (text, base, spans) => {
-  const out = [];
-  let at = 0;
-  for (const [a, b] of spans) {
-    if (b <= base || a >= base + text.length) continue;
-    const from = a - base, to = b - base;
-    if (from > at) out.push(<span key={out.length}>{text.slice(at, from)}</span>);
-    out.push(<b key={out.length} style={LIT}>{text.slice(from, to)}</b>);
-    at = to;
-  }
-  if (at < text.length) out.push(<span key={out.length}>{text.slice(at)}</span>);
-  return out;
-};
+const glyphs = (text, [from, to]) => [
+  text.slice(0, from),
+  <b key="numeral" style={LIT}>{text.slice(from, to)}</b>,
+  text.slice(to),
+];
 
 export const render = ({lines, minute}) => {
   const passage = current(lines, minute);
   if (!passage) return null;
   return (
     <div>
-      <div style={HOUR}>{glyphs(passage.right, 0, passage.spans)}</div>
-      <div style={MINUTE}>{glyphs(passage.left, passage.split, passage.spans)}</div>
+      <div style={HOUR}>{glyphs(passage.right, passage.spans[0])}</div>
+      <div style={MINUTE}>{glyphs(passage.left, passage.spans[1])}</div>
     </div>
   );
 };

@@ -10,7 +10,6 @@ own once the ticks stop.
 import asyncio, datetime, json, os, random, subprocess, time
 from collections import defaultdict
 from pathlib import Path
-import mlx.core as mx
 from gen import Clock, minute_key
 
 HERE = Path(__file__).resolve().parent
@@ -32,20 +31,16 @@ def load_store():
             store[line["time"]] = (store[line["time"]] + [line])[-KEEP:]
     return store
 
-async def line_for(clock, store, when, hour_line):
-    """`hour_line`, a passage from earlier in the same hour, lends its first
-    sentence so only the minute's is written."""
+async def line_for(clock, store, when):
     known = store[minute_key(when)]
     if known and on_low_battery():
         return random.choice(known)
-    right = hour_line and hour_line["right"]
-    line = await clock.generate(when, right, hour_line and hour_line["spans"][0])
+    line = await clock.generate(when)
     if line:
         known.append(line)
         del known[:-KEEP]
         with STORE.open("a", encoding="utf-8") as f:
             f.write(json.dumps(line, ensure_ascii=False) + "\n")
-        mx.clear_cache()
     return line
 
 def write(path, data):
@@ -63,8 +58,7 @@ async def main():
         lines = {k: v for k, v in lines.items() if k in wanted}
         for i, key in enumerate(wanted):
             if key not in lines:
-                same_hour = [v for k, v in lines.items() if k[:2] == key[:2]]
-                line = await line_for(clock, store, now + datetime.timedelta(minutes=i), same_hour[0] if same_hour else None)
+                line = await line_for(clock, store, now + datetime.timedelta(minutes=i))
                 if line:
                     lines[key] = line
                     write(OUT, {"lines": lines})

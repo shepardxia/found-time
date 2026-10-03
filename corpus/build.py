@@ -1,11 +1,12 @@
-"""Builds corpus.txt: clean sentences from Aozora Bunko, one per line, in order.
+"""Builds corpus.txt: clean sentences from Aozora Bunko, one per line in order,
+a blank line between works.
 
 Six authors, modern orthography, public domain. Ruby and editor's notes are
 stripped; a sentence is kept only if it could stand on the clock -- kana,
-kanji, 、 and 。 and nothing else -- and the first stretch of every work is
-skipped, so a seed is never a famous opening.
+kanji, 、 and 。, no numeral, and nothing else -- and the first stretch of
+every work is skipped, so a seed is never a famous opening.
 """
-import csv, io, json, random, re, sys, time, zipfile
+import csv, io, random, re, sys, time, zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.request import urlopen, Request
@@ -16,11 +17,11 @@ AUTHORS = {("梶井", "基次郎"), ("宮沢", "賢治"), ("夏目", "漱石"), 
 PER_AUTHOR = 50
 SKIP_HEAD = 0.05
 MIN, MAX = 14, 60
-NUMERAL = set("〇一二三四五六七八九十百千万億零半")
+NUMERAL = set("一二三四五六七八九十百千万億零半")
 
-def is_kana(c): return "぀" <= c <= "ヿ" or c in "ーゝゞヽヾ"
+def is_kana(c): return "぀" <= c <= "ヿ"
 def is_kanji(c): return "一" <= c <= "鿿" or c in "々〆ヶ"
-def clean(s): return all((is_kana(c) or is_kanji(c) or c in "、。") and c not in NUMERAL for c in s)
+def clean(s): return NUMERAL.isdisjoint(s) and all(is_kana(c) or is_kanji(c) or c in "、。" for c in s)
 
 def fetch(url):
     with urlopen(Request(url, headers={"User-Agent": "found-time/1 (personal desktop clock)"}), timeout=60) as r:
@@ -49,39 +50,30 @@ def body(raw):
     return re.sub(r"\s+", "", text)
 
 def sentences(text):
-    out = []
-    for s in re.split(r"(?<=[。！？])", text):
-        s = s.strip()
-        if MIN <= len(s) <= MAX and clean(s) and s[-1] == "。":
-            out.append(s)
-    return out
+    return [s for s in re.split(r"(?<=[。！？])", text) if MIN <= len(s) <= MAX and clean(s) and s[-1] == "。"]
 
-def work(author, title, url):
+def work(title, url):
     try:
         z = zipfile.ZipFile(io.BytesIO(fetch(url)))
         name = next(n for n in z.namelist() if n.endswith(".txt"))
         sents = sentences(body(z.read(name)))
         sents = sents[int(len(sents) * SKIP_HEAD):]
         time.sleep(0.2)
-        return {"author": author, "title": title, "sentences": sents} if len(sents) >= 10 else None
+        return sents if len(sents) >= 10 else None
     except Exception as e:
         print(f"  skip {title}: {e}", file=sys.stderr)
         return None
 
 if __name__ == "__main__":
     random.seed(0)
-    picked = index()
     jobs = []
-    for author, works in picked.items():
-        items = list(works.values())
+    for author, titled in index().items():
+        items = list(titled.values())
         random.shuffle(items)
-        jobs += [(author, t, u) for t, u in items[:PER_AUTHOR]]
-        print(f"{author}: {len(works)} works, taking {min(PER_AUTHOR, len(works))}")
+        jobs += items[:PER_AUTHOR]
+        print(f"{author}: {len(titled)} works, taking {min(PER_AUTHOR, len(titled))}")
     with ThreadPoolExecutor(4) as pool:
-        records = [r for r in pool.map(lambda j: work(*j), jobs) if r]
-    lines = []
-    for r in records:
-        lines += r["sentences"] + [""]                       # a blank line between works
-    (HERE / "corpus.txt").write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8")
-    n = sum(len(r["sentences"]) for r in records)
-    print(f"{len(records)} works, {n} sentences -> corpus.txt ({(HERE / 'corpus.txt').stat().st_size // 1024} KB)")
+        works = [s for s in pool.map(lambda j: work(*j), jobs) if s]
+    out = HERE / "corpus.txt"
+    out.write_text("\n\n".join("\n".join(s) for s in works) + "\n", encoding="utf-8")
+    print(f"{len(works)} works, {sum(map(len, works))} sentences -> corpus.txt ({out.stat().st_size // 1024} KB)")
