@@ -1,21 +1,16 @@
-"""Keeps the model resident and writes clock.json: the passage for this minute
-and the next, so the widget can switch at the boundary without waiting on a
-generation. Wakes once a minute, just past the boundary. Every line also goes
-into store.jsonl by minute of day; below 50% battery a minute the store already
-knows is served from there instead of being generated.
+"""Publish this minute and the next while the widget is ticking.
 
-Started by tick.sh and stays up while the widget keeps ticking; exits on its
-own once the ticks stop.
+Keep the model loaded for fresh passages. Below 50% on battery, draw from
+the last eight passages for that minute and generate only on a miss.
 """
-import asyncio, datetime, json, os, random, subprocess, time
-from collections import defaultdict
+import asyncio, datetime, json, random, subprocess, time
+from collections import defaultdict, deque
 from pathlib import Path
-from gen import Clock, minute_key
 
 HERE = Path(__file__).resolve().parent
 OUT, STORE, HEARTBEAT = HERE / "clock.json", HERE / "store.jsonl", HERE / ".tick"
-KEEP = 8                    # lines remembered per minute of day
-LOW_BATTERY = 50            # percent
+KEEP = 8
+LOW_BATTERY = 50
 IDLE_EXIT = 300             # seconds without a tick before exiting
 
 def on_low_battery():
@@ -24,49 +19,53 @@ def on_low_battery():
     return "discharging" in out and pct < LOW_BATTERY
 
 def load_store():
-    store = defaultdict(list)
+    store = defaultdict(lambda: deque(maxlen=KEEP))
     if STORE.exists():
-        for raw in STORE.read_text(encoding="utf-8").splitlines():
-            line = json.loads(raw)
-            store[line["time"]] = (store[line["time"]] + [line])[-KEEP:]
+        with STORE.open(encoding="utf-8") as f:
+            for raw in f:
+                line = json.loads(raw)
+                store[line["time"]].append(line)
     return store
 
-async def line_for(clock, store, when):
-    known = store[minute_key(when)]
-    if known and on_low_battery():
-        return random.choice(known)
-    line = await clock.generate(when)
-    if line:
-        known.append(line)
-        del known[:-KEEP]
-        with STORE.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(line, ensure_ascii=False) + "\n")
-    return line
-
-def write(path, data):
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, path)
+def publish(lines):
+    tmp = OUT.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"lines": lines}, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(OUT)
 
 async def main():
-    clock = Clock()
-    store = load_store()
+    clock = store = None
     lines = {}
-    while True:
-        now = datetime.datetime.now().replace(second=0, microsecond=0)
-        wanted = [minute_key(now + datetime.timedelta(minutes=i)) for i in (0, 1)]
-        lines = {k: v for k, v in lines.items() if k in wanted}
-        for i, key in enumerate(wanted):
-            if key not in lines:
-                line = await line_for(clock, store, now + datetime.timedelta(minutes=i))
-                if line:
-                    lines[key] = line
-                    write(OUT, {"lines": lines})
-        if time.time() - HEARTBEAT.stat().st_mtime > IDLE_EXIT:
-            return
-        # Sleep to just past the boundary, then write the minute after it.
+    while time.time() - HEARTBEAT.stat().st_mtime <= IDLE_EXIT:
+        if not on_low_battery():
+            store = None
+        elif store is None:
+            clock = None
+            store = load_store()
+
         now = datetime.datetime.now()
-        await asyncio.sleep(60 - now.second - now.microsecond / 1e6 + 1)
+        wanted = {t.strftime("%H:%M"): t for t in (now, now + datetime.timedelta(minutes=1))}
+        lines = {k: v for k, v in lines.items() if k in wanted}
+        for key, when in wanted.items():
+            if key in lines:
+                continue
+            if store is not None and store[key]:
+                line = random.choice(store[key])
+            else:
+                if clock is None:
+                    from gen import Clock
+                    clock = Clock()
+                line = await clock.generate(when)
+                if not line:
+                    continue
+                with STORE.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(line, ensure_ascii=False) + "\n")
+                if store is not None:
+                    store[key].append(line)
+            lines[key] = line
+            publish(lines)
+
+        # Wake just after the widget switches to the next minute.
+        await asyncio.sleep(61 - time.time() % 60)
 
 if __name__ == "__main__":
     asyncio.run(main())

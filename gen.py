@@ -7,9 +7,10 @@ column, carries its numeral once, and shows no other number. The prompt never
 names the time: it is the date and a few consecutive sentences of one work
 from the seed corpus, drawn afresh each time, which the passage continues.
 """
-import asyncio, datetime, json, math, random, sys
+import asyncio, datetime, gc, json, math, random, sys
 from pathlib import Path
-from llamppl import CachedCausalLM, LMContext, Model, TokenMask, smc_standard
+import mlx.core as mx
+from llamppl import CachedCausalLM, LMContext, Model, smc_standard
 from llamppl.distributions import Bernoulli
 from llamppl.util import logsumexp
 from corpus.build import NUMERAL, is_kana, is_kanji
@@ -37,11 +38,22 @@ def era_date(d):
     y = d.year - 2018
     return f"令和{'元' if y == 1 else numeral(y)}年{numeral(d.month)}月{numeral(d.day)}日"
 
-def minute_key(when): return when.strftime("%H:%M")
+def is_boundary(c): return is_kana(c) or c in "、。！？…・〜　"
+def japanese(s): return bool(s) and all(is_boundary(c) or is_kanji(c) for c in s)
 
-def is_punct(c): return c in "、。！？…・〜　"      # no brackets: a column has no room to close one
-def is_boundary(c): return is_kana(c) or is_punct(c)   # a numeral phrase opens after kana or punctuation
-def japanese(s): return bool(s) and all(is_kana(c) or is_kanji(c) or is_punct(c) for c in s)
+class ColumnMasks:
+    """Allowed tokens by remaining space, before and after the numeral."""
+    def __init__(self, lm, prose, col):
+        stops = set("".join(CLOSERS[col:]))
+        body = {i: v for i, v in prose.items() if stops.isdisjoint(v)}
+        counters = lm.token_mask(i for i, v in body.items() if v[0] in TIME_COUNTERS)
+        # The model's closers are single glyphs, allowed even at the cap.
+        endings = set(CLOSERS[col])
+        self.close_ids = [i for i, v in prose.items() if v in endings]
+        self.close = lm.token_mask(self.close_ids)
+        self.before = [lm.token_mask(i for i, v in body.items() if len(v) <= r) for r in range(CAP + 1)]
+        self.after = [m | self.close for m in self.before]
+        self.immediate = [m - counters for m in self.after]
 
 class Passage(Model):
     """The hour's column then the minute's, one per step."""
@@ -55,32 +67,33 @@ class Passage(Model):
         return {"clock"}
 
     async def step(self):
-        col, c = len(self.columns), self.clock
+        col = len(self.columns)
+        masks = self.clock.masks[col]
         target = self.targets[col]
         wait = self.context.token_count + random.randint(*WAIT)
-        base = len(str(self.context))
-        while not self.finished:
-            column = str(self.context)[base:]
+        column = ""
+        while True:
             room, placed = CAP - len(column), target in column
             if placed and column[-1] in CLOSERS[col]: break
             if not placed and self.context.token_count >= wait and is_boundary(column[-1]):
-                for tid in c.lm.tokenizer.encode(target, add_special_tokens=False):
+                for tid in self.clock.lm.tokenizer.encode(target, add_special_tokens=False):
                     await self.observe(self.context.next_token(), tid)
+                    if self.finished: return
+                column += target
                 continue
             if placed:
-                mask = (c.opens[col] & c.fit[room]) | (c.closes[col] & c.fit[room + 1])   # the closer sits past the cap
-                if column.endswith(target): mask = mask - c.time
+                mask = masks.immediate[room] if column.endswith(target) else masks.after[room]
                 if room <= LEAN:
                     # Proposes closing at least once per slot left; the importance weight keeps the model's odds the target.
-                    close = c.closes[col] & mask
-                    p = math.exp(logsumexp(self.context.next_token_logprobs[list(close)]))
-                    await self.sample(self.context.mask_dist(close), proposal=Bernoulli(max(min(p, 1.0), 1 / (room + 1))))
+                    p = math.exp(logsumexp(self.context.next_token_logprobs[masks.close_ids]))
+                    proposal = Bernoulli(max(min(p, 1.0), 1 / (room + 1)))
+                    await self.sample(self.context.mask_dist(masks.close), proposal=proposal)
             else:
-                mask = c.opens[col] & c.fit[room - len(target)]   # keeps room for the numeral
+                mask = masks.before[room - len(target)]   # keeps room for the numeral
             await self.observe(self.context.mask_dist(mask), True)
             if self.finished: return
-            await self.sample(self.context.next_token())
-        if self.finished: return
+            token = await self.sample(self.context.next_token())
+            column += self.clock.lm.str_vocab[token.token_id]
         self.columns.append(column)
         if col:
             self.finish()
@@ -89,17 +102,10 @@ class Passage(Model):
 class Clock:
     """The loaded model, its vocabulary masks, and the seed corpus, built once."""
     def __init__(self):
-        lm = self.lm = CachedCausalLM.from_pretrained(MODEL, backend="mlx")
-        vocab = lm.str_vocab
-        on_device = lambda m: TokenMask(m.on(lm.model.device))   # so the per-token set algebra never copies a mask over
-        prose = on_device(lm.token_mask(i for i, v in enumerate(vocab) if japanese(v) and NUMERAL.isdisjoint(v)))
-        ids = lambda pred: on_device(lm.token_mask(i for i in prose if pred(vocab[i])))
-        # A column holds nothing that ends it or a later column, except its own closer as its last glyph.
-        stops = ["".join(CLOSERS[i:]) for i in range(len(CLOSERS))]
-        self.opens = [prose - ids(lambda v: any(c in s for c in v)) for s in stops]
-        self.closes = [ids(lambda v: v.endswith(tuple(cl)) and not any(c in s for c in v[:-1])) for cl, s in zip(CLOSERS, stops)]
-        self.time = ids(lambda v: v[:1] in TIME_COUNTERS)
-        self.fit = [on_device(lm.masks.token_length_mask(max=r)) for r in range(CAP + 2)]
+        # Give particles doing extra mask or numeral work 100 µs to join the same GPU batch.
+        lm = self.lm = CachedCausalLM.from_pretrained(MODEL, backend="mlx", timeout=0.0001)
+        prose = {i: v for i, v in enumerate(lm.str_vocab) if japanese(v) and NUMERAL.isdisjoint(v)}
+        self.masks = [ColumnMasks(lm, prose, col) for col in range(len(CLOSERS))]
         self.works = [w.splitlines() for w in SEEDS.read_text(encoding="utf-8").split("\n\n")]
 
     def prompt(self, when):
@@ -112,12 +118,16 @@ class Clock:
         hour, minute = numeral(when.hour % 12 or 12), numeral(when.minute)
         for _ in range(TRIES):
             particles = await smc_standard(Passage(self, self.prompt(when), (hour, minute)), PARTICLES)
-            self.lm.clear_cache()                      # the next prompt shares no prefix with this run's KV rows
+            self.lm.clear_cache()
+            # MLX backend rows and their chunks reference each other. Release those
+            # cycles before returning their buffers to the OS for the idle minute.
+            gc.collect(1)
+            mx.clear_cache()
             done = [p for p in particles if len(p.columns) == 2]
             if not done: continue
             cols = max(done, key=lambda p: p.final_weight).columns
             spans = [[col.index(t), col.index(t) + len(t)] for col, t in zip(cols, (hour, minute))]
-            return {"time": minute_key(when), "right": cols[0], "left": cols[1], "spans": spans}
+            return {"time": when.strftime("%H:%M"), "right": cols[0], "left": cols[1], "spans": spans}
         return None
 
 if __name__ == "__main__":

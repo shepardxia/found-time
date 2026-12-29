@@ -27,13 +27,15 @@ brew services start ruecksicht
 rk add https://github.com/shepardxia/found-time
 ```
 
-Needs `llamppl` with the `mlx` extra on the Python that `tick.sh` names; the
-model, `LiquidAI/LFM2.5-1.2B-JP-202606-MLX-4bit`, downloads on the first
-minute. The seed corpus is built once with `python corpus/build.py`.
+Needs `llamppl` with the `mlx` extra on the Python that `tick.sh` names.
+Build the seed corpus once with `python corpus/build.py`. The first generation
+downloads `LiquidAI/LFM2.5-1.2B-JP-202606-MLX-4bit`.
 
 ## Files
 
-`gen.py` writes one minute. `clockd.py` keeps the model loaded and writes this
-minute and the next to `clock.json`; below 50% battery it serves a minute it
-has seen before from `store.jsonl`. `tick.sh` keeps `clockd` running.
-`index.jsx` draws it.
+`tick.sh` keeps `clockd.py` running. The daemon publishes this minute and the
+next to `clock.json` so `index.jsx` can switch at the minute boundary.
+
+`gen.py` generates each passage. Below 50% on battery, the daemon picks from
+the last eight passages for that minute in `store.jsonl`. It only loads the
+model if the minute is missing.

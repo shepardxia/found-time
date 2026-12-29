@@ -1,17 +1,12 @@
-// The time, found inside a passage of Japanese prose generated for it once a
-// minute (see gen.py). Two columns of 縦書き on the poster's right paper margin:
-// the hour's sentence on the right, the minute's on the left, dropped two
-// glyphs; only the numerals are black. Treatment 6c from the design pass.
+// Two columns of 縦書き. The hour is on the right, the minute on the left.
 
 export const command = "bash tick.sh";
 export const refreshFrequency = 60000;
 
-// The minute turns on a timer armed for the boundary itself: one wake per
-// minute, at :00, re-armed from there. The data tick only carries new lines.
+// Switch at :00 independently of the widget's data refresh.
 export const init = (dispatch) => {
   const arm = () => {
-    const now = new Date();
-    const wait = 60000 - (now.getSeconds() * 1000 + now.getMilliseconds());
+    const wait = 60000 - Date.now() % 60000;
     setTimeout(() => { dispatch({type: 'MINUTE', minute: minuteKey()}); arm(); }, wait);
   };
   arm();
@@ -25,18 +20,9 @@ export const updateState = (event, previous) => {
   if (event.type === 'MINUTE') return {...previous, minute: event.minute};
   try {
     return {...previous, lines: JSON.parse(event.output).lines};
-  } catch (e) {
+  } catch {
     return previous;
   }
-};
-
-// The line for the minute on the page's own clock, so the switch happens at
-// the boundary rather than on the next tick; if that minute has not been
-// written yet, the latest one that has.
-const current = (lines, minute) => {
-  if (lines[minute]) return lines[minute];
-  const keys = Object.keys(lines).sort();
-  return keys.length ? lines[keys[keys.length - 1]] : null;
 };
 
 const PITCH = 33;
@@ -79,7 +65,8 @@ const glyphs = (text, [from, to]) => [
 ];
 
 export const render = ({lines, minute}) => {
-  const passage = current(lines, minute);
+  // clockd writes in time order, including across midnight.
+  const passage = lines[minute] || Object.values(lines).at(-1);
   if (!passage) return null;
   return (
     <div>
